@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """
-SiteZip API — Any URL → ZIP, NO LIMIT, bypass headers, streaming.
-Works from website, APK, bot, cloned page, anywhere.
+SiteZip API — Any URL → ZIP, NO LIMIT, pure streaming ZIP (Zip64), bypass headers.
+No external zip library needed — works on Vercel, Render, VPS, anywhere.
 Supports ?url=, ?zip=, ?key=...&zip=..., double params, POST JSON.
 """
 
 import os
 import re
 import time
+import struct
+import zlib
+import binascii
+from datetime import datetime
 from urllib.parse import urljoin, urlparse, unquote
 
 from flask import Flask, request, jsonify, Response, stream_with_context
@@ -16,21 +20,19 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
-import zipstream
 
 app = Flask(__name__)
 
-# ---------- CORS: सब जगह से ----------
 CORS(app, resources={r"/*": {"origins": "*"}},
      allow_headers=["*"], methods=["GET", "POST", "OPTIONS"])
 
 # ---------- Config: NO LIMIT ----------
-TIMEOUT = 60          # per request 60 सेकंड
-MAX_ASSETS = 50000    # व्यावहारिक रूप से unlimited
+TIMEOUT = 60
+MAX_ASSETS = 50000
 CACHE_TTL = 600
 SOURCE_CACHE = {}
 
-# ---------- Bypass Headers (Cloudflare / anti-bot को धोखा) ----------
+# ---------- Bypass Headers ----------
 def build_headers(referer_url: str = None):
     h = {
         "User-Agent": (
@@ -40,8 +42,7 @@ def build_headers(referer_url: str = None):
         ),
         "Accept": (
             "text/html,application/xhtml+xml,application/xml;q=0.9,"
-            "image/avif,image/webp,image/apng,*/*;q=0.8,"
-            "application/signed-exchange;v=b3;q=0.7"
+            "image/avif,image/webp,image/apng,*/*;q=0.8"
         ),
         "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
         "Accept-Encoding": "gzip, deflate, br",
@@ -111,8 +112,7 @@ def fetch_html(url: str):
         return None, str(e)
 
 
-def stream_asset(url: str, chunk_size=1024 * 256):
-    """Generator: asset को chunk-by-chunk yield करता है (कोई limit नहीं)."""
+def stream_asset(url: str, chunk_size=256 * 1024):
     try:
         r = session.get(url, headers=build_headers(url), timeout=TIMEOUT, stream=True)
         r.raise_for_status()
@@ -124,7 +124,6 @@ def stream_asset(url: str, chunk_size=1024 * 256):
 
 
 def download_asset_full(url: str):
-    """CSS के लिए पूरा content चाहिए (rewrite करने हेतु)."""
     try:
         r = session.get(url, headers=build_headers(url), timeout=TIMEOUT)
         r.raise_for_status()
@@ -177,7 +176,6 @@ def rewrite_css(css: str, css_url: str, asset_map: dict) -> str:
 
 
 def extract_target_url():
-    """सभी तरह के URL params handle करता है"""
     for key in ("url", "zip", "target", "site", "link", "u"):
         val = request.args.get(key)
         if val and is_valid_url(val.strip()):
@@ -200,11 +198,288 @@ def extract_target_url():
     return ""
 
 
-# ---------- Streaming ZIP generator (NO SIZE LIMIT) ----------
+# ---------- Pure-Python Streaming ZIP (Zip64, no library) ----------
+class StreamingZip:
+    """
+    खुद का ZIP writer जो chunks को सीधे HTTP response में stream करता है।
+    zipstream-ng की ज़रूरत नहीं। 4GB+ (Zip64) भी संभालता है।
+    """
+
+    def __init__(self):
+        self.offset = 0
+        self.central_dir = []
+        self.date_time = datetime.now().timetuple()[:6]
+        self.count = 0
+
+    @staticmethod
+    def _dos_time(dt):
+        year, month, day, hour, minute, second = dt
+        dos_date = ((year - 1980) << 9) | (month << 5) | day
+        dos_time = (hour << 11) | (minute << 5) | (second // 2)
+        return dos_date, dos_time
+
+    @staticmethod
+    def _crc_from_bytes(data: bytes) -> int:
+        return binascii.crc32(data) & 0xFFFFFFFF
+
+    def _local_header(self, filename: str, compressed_size: int, uncompressed_size: int,
+                      crc: int, method: int):
+        dos_date, dos_time = self._dos_time(self.date_time)
+        name_bytes = filename.encode("utf-8")
+        # ZIP64 extra field if sizes > 4GB
+        need_zip64 = compressed_size > 0xFFFFFFFF or uncompressed_size > 0xFFFFFFFF
+
+        if not need_zip64:
+            header = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034b50,      # signature
+                20,              # version needed
+                0,               # flags
+                method,          # compression method
+                dos_time,
+                dos_date,
+                crc,
+                compressed_size,
+                uncompressed_size,
+                len(name_bytes),
+                0,               # extra length
+            )
+            extra = b""
+        else:
+            # Zip64 local header
+            extra = struct.pack(
+                "<HHQQ",
+                0x0001,          # ZIP64 extra field id
+                16,              # size
+                uncompressed_size,
+                compressed_size,
+            )
+            header = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034b50,
+                45,              # 4.5 = Zip64
+                0,
+                method,
+                dos_time,
+                dos_date,
+                0xFFFFFFFF,      # CRC placeholder
+                0xFFFFFFFF,
+                0xFFFFFFFF,
+                len(name_bytes),
+                len(extra),
+            )
+        return header + name_bytes + extra
+
+    def _central_header(self, filename: str, compressed_size: int, uncompressed_size: int,
+                        crc: int, method: int, local_offset: int):
+        dos_date, dos_time = self._dos_time(self.date_time)
+        name_bytes = filename.encode("utf-8")
+        need_zip64 = (
+            compressed_size > 0xFFFFFFFF or
+            uncompressed_size > 0xFFFFFFFF or
+            local_offset > 0xFFFFFFFF
+        )
+
+        if not need_zip64:
+            header = struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014b50,      # signature
+                20,              # version made
+                20,              # version needed
+                0,               # flags
+                method,
+                dos_time,
+                dos_date,
+                crc,
+                compressed_size,
+                uncompressed_size,
+                len(name_bytes),
+                0,               # extra length
+                0,               # comment length
+                0,               # disk number
+                0,               # internal attrs
+                0,               # external attrs
+                local_offset,
+            )
+            extra = b""
+        else:
+            extra_fields = []
+            if uncompressed_size > 0xFFFFFFFF:
+                extra_fields.append(uncompressed_size)
+            if compressed_size > 0xFFFFFFFF:
+                extra_fields.append(compressed_size)
+            if local_offset > 0xFFFFFFFF:
+                extra_fields.append(local_offset)
+
+            extra = struct.pack("<HH" + "Q" * len(extra_fields), 0x0001, 8 * len(extra_fields), *extra_fields)
+            header = struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014b50,
+                45,
+                45,
+                0,
+                method,
+                dos_time,
+                dos_date,
+                crc,
+                0xFFFFFFFF,
+                0xFFFFFFFF,
+                len(name_bytes),
+                len(extra),
+                0,
+                0,
+                0,
+                0,
+                0xFFFFFFFF,
+            )
+        return header + name_bytes + extra
+
+    def add_bytes(self, filename: str, data: bytes, method: int = zlib.ZIP_DEFLATED):
+        """पूरा bytes data एक बार में add करो (छोटे file/CSS के लिए)।"""
+        crc = self._crc_from_bytes(data)
+        uncompressed_size = len(data)
+
+        if method == zlib.ZIP_STORED:
+            compressed = data
+        else:
+            compressor = zlib.compressobj(6, zlib.DEFLATED, -15)
+            compressed = compressor.compress(data) + compressor.flush()
+
+        compressed_size = len(compressed)
+        local_offset = self.offset
+        header = self._local_header(filename, compressed_size, uncompressed_size, crc, method)
+        self.offset += len(header) + compressed_size
+
+        self.central_dir.append(self._central_header(
+            filename, compressed_size, uncompressed_size, crc, method, local_offset
+        ))
+        self.count += 1
+        return header + compressed
+
+    def add_stream(self, filename: str, stream, method: int = zlib.ZIP_DEFLATED):
+        """
+        Generator/iterable stream को chunk-by-chunk ZIP में add करो।
+        हर yielded chunk पहले local header के साथ, फिर raw chunks।
+        """
+        # पहले header नहीं दे सकते क्योंकि CRC/size unknown है —
+        # इसलिए stream को data descriptor (flag bit 3) के साथ लिखते हैं।
+        name_bytes = filename.encode("utf-8")
+        dos_date, dos_time = self._dos_time(self.date_time)
+        local_offset = self.offset
+        flags = 0x0008  # data descriptor
+
+        header = struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034b50,
+            20,
+            flags,
+            method,
+            dos_time,
+            dos_date,
+            0,
+            0,
+            0,
+            len(name_bytes),
+            0,
+        )
+        yield header + name_bytes
+        self.offset += len(header) + len(name_bytes)
+
+        crc = 0
+        uncompressed_size = 0
+        compressed_size = 0
+        compressor = zlib.compressobj(6, zlib.DEFLATED, -15) if method == zlib.ZIP_DEFLATED else None
+
+        for chunk in stream:
+            if not chunk:
+                continue
+            uncompressed_size += len(chunk)
+            crc = (crc ^ (zlib.crc32(chunk) & 0xFFFFFFFF)) if False else (binascii.crc32(chunk, crc) & 0xFFFFFFFF)
+            if compressor:
+                out = compressor.compress(chunk)
+            else:
+                out = chunk
+            if out:
+                compressed_size += len(out)
+                self.offset += len(out)
+                yield out
+
+        # flush compressor
+        if compressor:
+            out = compressor.flush()
+            if out:
+                compressed_size += len(out)
+                self.offset += len(out)
+                yield out
+
+        # data descriptor
+        descriptor = struct.pack("<IIII", 0x08074b50, crc, compressed_size, uncompressed_size)
+        self.offset += len(descriptor)
+        yield descriptor
+
+        # central directory entry
+        self.central_dir.append(self._central_header(
+            filename, compressed_size, uncompressed_size, crc, method, local_offset
+        ))
+        self.count += 1
+
+    def finalize(self):
+        """Central directory + EOCD (और Zip64 EOCD अगर ज़रूरत हो) yield करो।"""
+        cd_start = self.offset
+        for cd in self.central_dir:
+            self.offset += len(cd)
+            yield cd
+        cd_size = self.offset - cd_start
+
+        # Zip64 EOCD अगर count > 65535 या offset/size > 4GB
+        need_zip64 = self.count > 0xFFFF or cd_size > 0xFFFFFFFF or cd_start > 0xFFFFFFFF
+
+        if need_zip64:
+            eocd64_offset = self.offset
+            eocd64 = struct.pack(
+                "<IQHHIIQQQQ",
+                0x06064b50,
+                44,                  # size of Zip64 EOCD
+                45,                  # version made
+                45,                  # version needed
+                0,
+                0,
+                self.count,
+                self.count,
+                cd_size,
+                cd_start,
+            )
+            self.offset += len(eocd64)
+            yield eocd64
+
+            locator = struct.pack(
+                "<IIQI",
+                0x07064b50,
+                0,
+                eocd64_offset,
+                1,
+            )
+            self.offset += len(locator)
+            yield locator
+
+        eocd = struct.pack(
+            "<IHHHHIIH",
+            0x06054b50,
+            0,
+            0,
+            min(self.count, 0xFFFF),
+            min(self.count, 0xFFFF),
+            min(cd_size, 0xFFFFFFFF),
+            min(cd_start, 0xFFFFFFFF),
+            0,
+        )
+        yield eocd
+
+
+# ---------- Main ZIP stream generator ----------
 def stream_zip(url: str):
     html, err = fetch_html(url)
     if err:
-        # fallback: proxy fetch के ज़रिए दोबारा कोशिश
         try:
             proxy = f"https://r.jina.ai/{url}"
             r = session.get(proxy, headers=build_headers(), timeout=TIMEOUT)
@@ -224,10 +499,9 @@ def stream_zip(url: str):
     # 1. Collect asset URLs
     asset_entries = []
     tag_attr_map = [
-        ("img", "src"), ("img", "data-src"), ("img", "data-original"), ("img", "srcset"),
+        ("img", "src"), ("img", "data-src"), ("img", "data-original"),
         ("script", "src"), ("link", "href"),
-        ("source", "src"), ("source", "srcset"),
-        ("video", "src"), ("video", "poster"),
+        ("source", "src"), ("video", "src"), ("video", "poster"),
         ("audio", "src"), ("iframe", "src"), ("embed", "src"),
         ("object", "data"), ("track", "src"), ("input", "src"),
     ]
@@ -267,44 +541,16 @@ def stream_zip(url: str):
             unique.append((u, k))
     unique = unique[:MAX_ASSETS]
 
-    # 2. ZipStream
-    zs = zipstream.ZipStream(compress_type=zipstream.ZIP_DEFLATED)
+    # 2. Setup StreamingZip
+    zs = StreamingZip()
     css_entries = []
 
+    # पहले सारे assets की list तैयार करो ताकि HTML rewrite कर सकें
     for asset_url, _kind in unique:
         local_path = get_asset_path(asset_url, base_domain, used_paths)
         asset_map[asset_url] = local_path
 
-        def make_gen(a_url=asset_url, l_path=local_path):
-            if l_path.lower().endswith(".css"):
-                content, derr = download_asset_full(a_url)
-                if derr or content is None:
-                    return iter([])
-                css_entries.append((a_url, l_path, content))
-                return iter([])
-            return stream_asset(a_url)
-
-        zs.add(make_gen(), arcname=local_path)
-
-    # 3. Nested CSS assets
-    for css_url, css_local, raw in list(css_entries):
-        try:
-            css_text = raw.decode("utf-8", errors="ignore")
-            for n in extract_css_urls(css_text):
-                nfull = urljoin(css_url, n)
-                if nfull in asset_map:
-                    continue
-                local_path = get_asset_path(nfull, base_domain, used_paths)
-                asset_map[nfull] = local_path
-
-                def make_nested_gen(a_url=nfull):
-                    return stream_asset(a_url)
-
-                zs.add(make_nested_gen(), arcname=local_path)
-        except Exception:
-            continue
-
-    # 4. Rewrite HTML
+    # 3. Rewrite HTML BEFORE adding anything
     for tag in soup.find_all(True):
         for attr in ("src", "href", "poster", "data-src", "data-original", "data", "content"):
             val = tag.get(attr)
@@ -356,21 +602,49 @@ def stream_zip(url: str):
         meta["charset"] = "utf-8"
         head.insert(0, meta)
 
-    # 5. Add rewritten CSS
+    # 4. index.html पहले add करो (छोटा)
+    yield from zs.add_bytes("index.html", str(soup).encode("utf-8"), method=zlib.ZIP_DEFLATED)
+
+    # 5. अब assets एक-एक करके add + stream करो
+    #    CSS पहले full download (rewrite हेतु), बाकी stream
+    for asset_url, _kind in unique:
+        local_path = asset_map[asset_url]
+
+        if local_path.lower().endswith(".css"):
+            content, derr = download_asset_full(asset_url)
+            if derr or content is None:
+                continue
+            css_entries.append((asset_url, local_path, content))
+            try:
+                css_text = content.decode("utf-8", errors="ignore")
+                rewritten = rewrite_css(css_text, asset_url, asset_map)
+                data = rewritten.encode("utf-8")
+            except Exception:
+                data = content
+            yield from zs.add_bytes(local_path, data, method=zlib.ZIP_DEFLATED)
+        else:
+            # बड़ी file: stream के रूप में add करो (memory में नहीं)
+            # पहले header बिना size के नहीं दे सकते — इसलिए generator से stream
+            yield from zs.add_stream(local_path, stream_asset(asset_url), method=zlib.ZIP_DEFLATED)
+
+    # 6. Nested CSS assets (fonts, bg images)
+    processed = set()
     for css_url, css_local, raw in css_entries:
         try:
             css_text = raw.decode("utf-8", errors="ignore")
-            data = rewrite_css(css_text, css_url, asset_map).encode("utf-8")
+            for n in extract_css_urls(css_text):
+                nfull = urljoin(css_url, n)
+                if nfull in asset_map or nfull in processed:
+                    continue
+                processed.add(nfull)
+                local_path = get_asset_path(nfull, base_domain, used_paths)
+                asset_map[nfull] = local_path
+                yield from zs.add_stream(local_path, stream_asset(nfull), method=zlib.ZIP_DEFLATED)
         except Exception:
-            data = raw
-        zs.add(data, arcname=css_local)
+            continue
 
-    # 6. Add index.html
-    zs.add(str(soup).encode("utf-8"), arcname="index.html")
-
-    # 7. Stream
-    for chunk in zs:
-        yield chunk
+    # 7. Finalize ZIP
+    yield from zs.finalize()
 
 
 # ---------- Routes ----------
@@ -378,7 +652,7 @@ def stream_zip(url: str):
 def home():
     return jsonify({
         "service": "SiteZip API",
-        "tagline": "Any URL → ZIP, NO LIMIT, bypass, streaming",
+        "tagline": "Any URL → ZIP, NO LIMIT, pure streaming",
         "status": "ok",
         "limits": "none",
         "endpoints": {
@@ -415,7 +689,6 @@ def _serve_zip(url: str):
         "Content-Type": "application/octet-stream",
         "X-Accel-Buffering": "no",
         "Cache-Control": "no-cache",
-        "Transfer-Encoding": "chunked",
     }
     return Response(
         stream_with_context(stream_zip(url)),
@@ -441,7 +714,6 @@ def api_copy():
     return _serve_zip(url)
 
 
-# ---------- CORS headers ----------
 @app.after_request
 def add_cors_headers(resp):
     resp.headers["Access-Control-Allow-Origin"] = "*"
